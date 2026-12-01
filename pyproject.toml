@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "rsc-client"
-version = "1.9.20261102"
+version = "1.10.20261102"
 description = "Low-level Python bindings for the Rubrik Security Cloud GraphQL API"
 readme = "README.md"
 license = "MIT"
@@ -25,7 +25,7 @@ classifiers = [
   "Topic :: Software Development :: Libraries :: Python Modules",
 ]
 dependencies = [
-    "sgqlc==18",
+    "sgqlc==19",
     "requests==2.34.2",
     "certifi==2026.10.19",
     "rank-bm25==0.2.2",
