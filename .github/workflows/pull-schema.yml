@@ -53,12 +53,14 @@ jobs:
           curl -fsSL -o "/tmp/${{ steps.latest.outputs.name }}" \
             "https://raw.githubusercontent.com/$SOURCE_REPO/main/$SOURCE_DIR/${{ steps.latest.outputs.name }}"
 
+      - uses: astral-sh/setup-uv@v6
+
       - name: Check it builds as a schema
         run: |
           # Reject truncated or unparsable files before they reach main.
-          # Same graphql-core line schema-update.yml resolves to (via sgqlc).
-          pip install "graphql-core>=3.2.6,<3.3"
-          python3 -c "import sys; from graphql import build_schema; build_schema(open(sys.argv[1]).read())" \
+          # Uses the graphql-core from uv.lock, the same one schema-update.yml uses.
+          uv sync --locked --no-default-groups
+          .venv/bin/python -c "import sys; from graphql import build_schema; build_schema(open(sys.argv[1]).read())" \
             "/tmp/${{ steps.latest.outputs.name }}"
 
       - name: Compare with ours

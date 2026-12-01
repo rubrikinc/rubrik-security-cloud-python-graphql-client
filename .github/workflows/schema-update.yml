@@ -31,10 +31,15 @@ jobs:
         with:
           python-version: "3.11"
 
-      # Install the package's own pinned dependencies, so the bindings are
-      # generated with the same sgqlc (and graphql-core) that users run.
+      - uses: astral-sh/setup-uv@v6
+
+      # Install from uv.lock, so the bindings and the index are generated with
+      # the locked sgqlc and graphql-core. pull-schema.yml checks schemas with
+      # the same lock. Building and publishing happen in publish.yml.
       - name: Install dependencies
-        run: pip install . hatch twine
+        run: |
+          uv sync --locked --no-default-groups
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
 
       - name: Find latest schema file
         id: schema
@@ -72,8 +77,6 @@ jobs:
         run: |
           VERSION="${{ steps.schema.outputs.version }}"
           sed -i "s/^version = .*/version = \"$VERSION\"/" pyproject.toml
-
-      - uses: astral-sh/setup-uv@v6
 
       - name: Re-lock with the new version
         run: uv lock
