@@ -55,9 +55,33 @@ class RSCClient:
             urlopen=opener.open,
         )
 
+    @staticmethod
+    def _is_unauthorized(result) -> bool:
+        """True if RSC rejected the access token (HTTP 401).
+
+        sgqlc's HTTPEndpoint does not raise on HTTP errors; it returns
+        {"data": None, "errors": [{..., "status": <code>}]}.
+        """
+        errors = result.get("errors") if isinstance(result, dict) else None
+        return any(isinstance(e, dict) and e.get("status") == 401 for e in errors or ())
+
+    def _call(self, operation, variables):
+        """Run one GraphQL request; on a 401, get a new token and retry once.
+
+        RSC revokes issued access tokens at once when a service account's
+        secret is rotated or the account is deleted. Without this, a cached
+        token keeps failing with 401 until it expires (hours), even though the
+        current credentials would get a valid one.
+        """
+        result = self.endpoint(operation, variables=variables)
+        if self._is_unauthorized(result):
+            self._token_manager.invalidate()
+            result = self.endpoint(operation, variables=variables)
+        return result
+
     def execute(self, operation, variables: dict = None, max_records: int = None):
         variables = dict(variables or {})
-        result = self.endpoint(operation, variables=variables)
+        result = self._call(operation, variables)
 
         data = result.get("data") or {}
         result.pop("headers", None)
@@ -82,7 +106,7 @@ class RSCClient:
                     break
                 after = conn["pageInfo"]["endCursor"]
                 variables["after"] = after
-                conn = self.endpoint(operation, variables=variables)["data"][conn_key]
+                conn = self._call(operation, variables)["data"][conn_key]
                 # Guard against a non-advancing cursor. If the operation does not
                 # declare `$after` and pass `after: $after` to the connection, the
                 # injected cursor is ignored and the server returns the same page

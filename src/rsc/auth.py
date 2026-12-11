@@ -29,6 +29,17 @@ class TokenManager:
             return cached["access_token"]
         return self._fetch_token()
 
+    def invalidate(self) -> None:
+        """Drop the cached access token, so the next get_token() fetches a new one.
+
+        Call this when RSC rejects the token (HTTP 401): RSC revokes issued
+        tokens when a credential is rotated or deleted, before they expire.
+        """
+        try:
+            self._cache_file.unlink()
+        except FileNotFoundError:
+            pass
+
     def _load_cache(self) -> Optional[dict]:
         if not self._cache_file.exists():
             return None
