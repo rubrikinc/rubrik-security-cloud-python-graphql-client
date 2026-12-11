@@ -269,4 +269,6 @@ Then commit the updated `mcp_index.json`, `mcp_types.json`, and `mcp_bm25_corpus
 
 ## Token caching
 
-Tokens are cached in `~/.rsc/token_cache_<hash>.json` (`0600` permissions) and reused until 60 seconds before expiry. Short-lived callers like cron jobs or Telegraf scripts won't re-authenticate on every run. Cache files are keyed by a hash of the RSC URL so multiple accounts on the same machine stay isolated.
+Tokens are cached in `~/.rsc/token_cache_<hash>.json` (`0600` permissions) and reused until 60 seconds before expiry. Short-lived callers like cron jobs or Telegraf scripts won't re-authenticate on every run. Cache files are keyed by a hash of the RSC URL and client ID, so multiple accounts on the same machine stay isolated.
+
+RSC revokes issued tokens at once when you rotate a service account's secret or delete the account. If RSC rejects a cached token with HTTP 401, `execute()` deletes the cache file, gets a new token with the current credentials and retries the request once. After a secret rotation you only need to update the credentials; you don't need to clear the cache by hand.
