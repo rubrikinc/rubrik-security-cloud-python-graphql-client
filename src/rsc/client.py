@@ -14,14 +14,22 @@ _LARGE_RESULT_THRESHOLD = 1000
 
 class RSCClient:
     def __init__(self, config: Config = None, service_account_file=None,
-                 product: str = None, product_version: str = None):
+                 product: str = None, product_version: str = None,
+                 token_cache: str = None):
+        """Create a client.
+
+        token_cache: "file" (default) keeps the RSC access token in ~/.rsc,
+        mode 0600, so separate runs reuse it. "memory" keeps it in this process
+        only and never writes it to disk. Without the argument, the
+        RSC_TOKEN_CACHE environment variable decides, then "file".
+        """
         if config is not None:
             self._config = config
         elif service_account_file is not None:
             self._config = load_config_from_service_account(service_account_file)
         else:
             self._config = load_config()
-        self._token_manager = TokenManager(self._config)
+        self._token_manager = TokenManager(self._config, token_cache=token_cache)
         self._product = product
         self._product_version = product_version
 

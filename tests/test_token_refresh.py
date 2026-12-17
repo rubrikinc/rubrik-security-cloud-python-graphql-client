@@ -53,6 +53,7 @@ def setup(tmp_path, monkeypatch):
         issued.append(token)
         fd_path = self._cache_file
         fd_path.write_text(json.dumps({"access_token": token, "expires_at": time.time() + 3600}))
+        fd_path.chmod(0o600)
         return token
 
     monkeypatch.setattr(TokenManager, "_fetch_token", fake_fetch)
@@ -61,6 +62,7 @@ def setup(tmp_path, monkeypatch):
     # Seed the on-disk cache with a token that RSC has since revoked.
     client._token_manager._cache_file.write_text(
         json.dumps({"access_token": "revoked", "expires_at": time.time() + 3600}))
+    client._token_manager._cache_file.chmod(0o600)
     return client, issued
 
 

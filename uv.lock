@@ -1,5 +1,5 @@
 version = 1
-revision = 2
+revision = 3
 requires-python = ">=3.10"
 resolution-markers = [
     "python_full_version >= '3.12'",
@@ -428,7 +428,7 @@ wheels = [
 
 [[package]]
 name = "rsc-client"
-version = "1.11.20261130"
+version = "1.12.20261130"
 source = { editable = "." }
 dependencies = [
     { name = "certifi" },

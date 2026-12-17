@@ -12,16 +12,53 @@ from .config import Config
 from ._version import _user_agent
 
 
+TOKEN_CACHE_MODES = ("file", "memory")
+
+
+def resolve_token_cache(token_cache: Optional[str] = None) -> str:
+    """Pick the token cache mode: the argument, else RSC_TOKEN_CACHE, else "file".
+
+    "file" keeps the access token in ~/.rsc (mode 0600) so short-lived
+    processes, such as scheduled jobs that start a new process for each run,
+    reuse one token instead of signing in to RSC on every run. "memory" keeps
+    the token in this process only and never writes it to disk; use it for
+    long-running services.
+    """
+    mode = token_cache or os.environ.get("RSC_TOKEN_CACHE") or "file"
+    mode = mode.strip().lower()
+    if mode not in TOKEN_CACHE_MODES:
+        raise ValueError(
+            f"Unknown token cache mode {mode!r}; use one of: {', '.join(TOKEN_CACHE_MODES)}"
+        )
+    return mode
+
+
 class TokenManager:
-    def __init__(self, config: Config):
+    def __init__(self, config: Config, token_cache: Optional[str] = None):
         self._config = config
+        self._mode = resolve_token_cache(token_cache)
+        self._memory: Optional[dict] = None
+        self._cache_file: Optional[Path] = None
+        if self._mode == "memory":
+            return
         self._rsc_dir = Path.home() / ".rsc"
         self._rsc_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # mkdir's mode applies only when it creates the folder; tighten a
+        # folder that already exists with a wider mode.
+        try:
+            if self._rsc_dir.stat().st_mode & 0o077:
+                os.chmod(self._rsc_dir, 0o700)
+        except OSError:
+            pass
         # Key on the credential, not just the tenant, so a service account and a
         # PAT for the same tenant never share (and silently swap) a cached token.
         cache_key = f"{config.url}|{config.client_id}"
         key_hash = hashlib.sha256(cache_key.encode()).hexdigest()[:12]
         self._cache_file = self._rsc_dir / f"token_cache_{key_hash}.json"
+
+    @property
+    def token_cache(self) -> str:
+        return self._mode
 
     def get_token(self) -> str:
         cached = self._load_cache()
@@ -35,19 +72,40 @@ class TokenManager:
         Call this when RSC rejects the token (HTTP 401): RSC revokes issued
         tokens when a credential is rotated or deleted, before they expire.
         """
+        self._memory = None
+        if self._cache_file is None:
+            return
         try:
             self._cache_file.unlink()
         except FileNotFoundError:
             pass
 
     def _load_cache(self) -> Optional[dict]:
-        if not self._cache_file.exists():
+        if self._mode == "memory":
+            return self._memory
+        try:
+            st = self._cache_file.stat()
+        except OSError:
+            return None
+        # Do not trust a token file that other users can read or that belongs
+        # to another user: get a new token, and the write below resets it to 0600.
+        if st.st_mode & 0o077 or (hasattr(os, "getuid") and st.st_uid != os.getuid()):
             return None
         try:
             with open(self._cache_file) as f:
                 return json.load(f)
         except (json.JSONDecodeError, OSError):
             return None
+
+    def _save_cache(self, cache: dict) -> None:
+        if self._mode == "memory":
+            self._memory = cache
+            return
+        fd = os.open(self._cache_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        # O_CREAT's mode applies only to a new file; set 0600 on every write.
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(cache, f)
 
     def _fetch_token(self) -> str:
         # `requests` and `urllib` (used for the GraphQL calls in client.py) each
@@ -79,8 +137,5 @@ class TokenManager:
         data = resp.json()
         token = data["access_token"]
         expires_in = data.get("expires_in", 3600)
-        cache = {"access_token": token, "expires_at": time.time() + expires_in}
-        fd = os.open(self._cache_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as f:
-            json.dump(cache, f)
+        self._save_cache({"access_token": token, "expires_at": time.time() + expires_in})
         return token
