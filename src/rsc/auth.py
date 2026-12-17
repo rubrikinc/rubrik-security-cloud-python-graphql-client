@@ -29,6 +29,13 @@ _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 # signs in to RSC once per credential, not once per request.
 _MEMORY_CACHE: dict = {}
 _MEMORY_LOCK = threading.Lock()
+# File mode, when the cache file cannot be written (read-only or foreign-owned
+# ~/.rsc, full disk): keep the token in this process instead, so a long-running
+# process does not sign in on every request.
+_FALLBACK_CACHE: dict = {}
+# File mode: the last token RSC rejected (401) per credential. Never read it
+# back from a cache file that could not be deleted.
+_REJECTED: dict = {}
 # One lock per credential around "load, fetch, save", so clients that start at
 # the same time (or reach the refresh margin together) sign in once.
 _FETCH_LOCKS: dict = {}
@@ -166,10 +173,16 @@ class TokenManager:
                 if entry and (stale_token is None or entry.get("access_token") == stale_token):
                     del _MEMORY_CACHE[self._memory_key]
             return
-        if stale_token is not None:
-            cached = self._load_cache()
-            if cached and cached.get("access_token") != stale_token:
-                return
+        on_disk = self._read_file()
+        with _MEMORY_LOCK:
+            fallback = _FALLBACK_CACHE.get(self._memory_key)
+            if fallback and (stale_token is None or fallback.get("access_token") == stale_token):
+                del _FALLBACK_CACHE[self._memory_key]
+            rejected = stale_token or (on_disk or {}).get("access_token")
+            if rejected:
+                _REJECTED[self._memory_key] = rejected
+        if stale_token is not None and on_disk and on_disk.get("access_token") != stale_token:
+            return          # the file already holds a newer token
         try:
             self._cache_file.unlink()
         except FileNotFoundError:
@@ -183,6 +196,19 @@ class TokenManager:
         if self._mode == "memory":
             with _MEMORY_LOCK:
                 return _MEMORY_CACHE.get(self._memory_key)
+        with _MEMORY_LOCK:
+            fallback = _FALLBACK_CACHE.get(self._memory_key)
+            rejected = _REJECTED.get(self._memory_key)
+        if self._fresh(fallback):
+            return fallback
+        cached = self._read_file()
+        if cached and rejected and cached.get("access_token") == rejected:
+            return None
+        return cached
+
+    def _read_file(self) -> Optional[dict]:
+        if self._cache_file is None:
+            return None
         try:
             # O_NOFOLLOW: never read a token through a planted symlink.
             fd = os.open(self._cache_file, os.O_RDONLY | _O_NOFOLLOW)
@@ -261,13 +287,19 @@ class TokenManager:
         data = resp.json()
         token = data["access_token"]
         expires_in = data.get("expires_in", 3600)
+        cache = {"access_token": token, "expires_at": time.time() + expires_in}
         try:
-            self._save_cache({"access_token": token, "expires_at": time.time() + expires_in})
+            self._save_cache(cache)
+            if self._mode == "file":
+                with _MEMORY_LOCK:
+                    _FALLBACK_CACHE.pop(self._memory_key, None)
         except OSError as exc:
+            with _MEMORY_LOCK:
+                _FALLBACK_CACHE[self._memory_key] = cache
             # The cache is only an optimization: a full disk, a read-only or
             # foreign-owned ~/.rsc, or (on Windows) a reader that holds the file
             # open must not fail a call that already has a valid token.
             _warn_once(f"save:{self._cache_file}",
-                       f"could not write the token cache {self._cache_file} ({exc}); "
-                       "each run will sign in to RSC again until this is fixed.")
+                       f"could not write the token cache {self._cache_file} ({exc}); this "
+                       "process keeps the token in memory, but each new process signs in to RSC again.")
         return token

@@ -38,6 +38,8 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setattr("rsc.auth.Path.home", staticmethod(lambda: tmp_path))
     monkeypatch.setattr("rsc.auth._MEMORY_CACHE", {})
     monkeypatch.setattr("rsc.auth._WARNED", set())
+    monkeypatch.setattr("rsc.auth._FALLBACK_CACHE", {})
+    monkeypatch.setattr("rsc.auth._REJECTED", {})
     monkeypatch.delenv("RSC_TOKEN_CACHE", raising=False)
     issued = []
 
@@ -257,8 +259,12 @@ def test_unwritable_cache_folder_still_returns_the_token(home, capsys):
     rsc_dir = tmp_path / ".rsc"
     rsc_dir.chmod(0o500)                      # like a folder another user owns
     try:
+        tm = TokenManager(_config())
+        for _ in range(5):
+            assert tm.get_token() == "tok-0"
+        # A new client in the same process reuses it too: one sign-in in all.
         assert TokenManager(_config()).get_token() == "tok-0"
-        assert TokenManager(_config()).get_token() == "tok-1"   # nothing cached
+        assert issued == ["tok-0"]
         err = capsys.readouterr().err
         assert err.count("could not write the token cache") == 1  # warned once
     finally:
@@ -351,3 +357,51 @@ def test_late_401_keeps_a_token_another_thread_stored(home, monkeypatch):
     monkeypatch.setattr(client_mod, "HTTPEndpoint", Endpoint)
     assert client.execute("query { accountId }")["data"] == {"accountId": "acct"}
     assert calls == ["old", "newer"] and issued == []   # no extra sign-in
+
+
+@posix_only
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root ignores modes")
+def test_revoked_token_in_an_undeletable_file_is_not_reused(home, monkeypatch):
+    """A 401 where the cache file cannot be deleted must not loop on the revoked token."""
+    import rsc.client as client_mod
+    tmp_path, issued = home
+    tm = TokenManager(_config())
+    tm._cache_file.write_text(json.dumps({"access_token": "revoked", "expires_at": time.time() + 3600}))
+    tm._cache_file.chmod(0o600)
+    (tmp_path / ".rsc").chmod(0o500)           # the file can be read, not deleted or replaced
+    calls = []
+
+    class Endpoint:
+        def __init__(self, url, headers, timeout=None, urlopen=None):
+            self.base_headers = headers
+            self.token = headers["Authorization"].removeprefix("Bearer ")
+
+        def __call__(self, operation, variables=None):
+            calls.append(self.token)
+            if self.token == "revoked":
+                return {"data": None, "errors": [{"message": "HTTP Error 401", "status": 401}]}
+            return {"data": {"accountId": "acct"}}
+
+    monkeypatch.setattr(client_mod, "HTTPEndpoint", Endpoint)
+    try:
+        client = RSCClient(config=_config())
+        assert client.execute("query { accountId }")["data"] == {"accountId": "acct"}
+        assert client.execute("query { accountId }")["data"] == {"accountId": "acct"}
+        assert calls == ["revoked", "tok-0", "tok-0"] and issued == ["tok-0"]
+    finally:
+        (tmp_path / ".rsc").chmod(0o700)
+
+
+def test_fallback_is_dropped_once_the_file_can_be_written(home, monkeypatch):
+    import rsc.auth
+    tmp_path, issued = home
+    real_replace = os.replace
+    monkeypatch.setattr("rsc.auth.os.replace", lambda a, b: (_ for _ in ()).throw(PermissionError("busy")))
+    tm = TokenManager(_config())
+    tm.get_token()
+    assert rsc.auth._FALLBACK_CACHE
+    monkeypatch.setattr("rsc.auth.os.replace", real_replace)
+    tm.invalidate(stale_token="tok-0")
+    assert tm.get_token() == "tok-1"
+    assert not rsc.auth._FALLBACK_CACHE        # the file holds it now
+    assert json.loads(tm._cache_file.read_text())["access_token"] == "tok-1"
