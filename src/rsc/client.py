@@ -36,6 +36,8 @@ class RSCClient:
     @property
     def endpoint(self) -> HTTPEndpoint:
         token = self._token_manager.get_token()
+        # Kept so a 401 drops only this token, not a newer one another client stored.
+        self._last_token = token
         headers = {"Authorization": f"Bearer {token}"}
         headers.update(_sdk_headers(self._product, self._product_version))
         # sgqlc's HTTPEndpoint defaults to plain urllib.request.urlopen, which
@@ -83,7 +85,7 @@ class RSCClient:
         """
         result = self.endpoint(operation, variables=variables)
         if self._is_unauthorized(result):
-            self._token_manager.invalidate()
+            self._token_manager.invalidate(getattr(self, "_last_token", None))
             result = self.endpoint(operation, variables=variables)
         return result
 

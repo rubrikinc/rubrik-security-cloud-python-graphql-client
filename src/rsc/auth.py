@@ -1,6 +1,9 @@
 import hashlib
 import json
 import os
+import secrets
+import stat
+import sys
 import threading
 import time
 from pathlib import Path
@@ -15,11 +18,25 @@ from ._version import _user_agent
 
 TOKEN_CACHE_MODES = ("file", "memory")
 
+# File modes and owners are POSIX ideas. On Windows, st_mode reports 0o666 for
+# every writable file and os.fchmod exists only from Python 3.13, so the mode
+# and owner checks run on POSIX only (the user profile ACL protects ~/.rsc there).
+_POSIX = os.name == "posix"
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
 # Memory cache, shared by every client in this process and keyed like the
 # file cache, so a service that creates a new RSCClient per request still
 # signs in to RSC once per credential, not once per request.
 _MEMORY_CACHE: dict = {}
 _MEMORY_LOCK = threading.Lock()
+# One lock per credential around "load, fetch, save", so clients that start at
+# the same time (or reach the refresh margin together) sign in once.
+_FETCH_LOCKS: dict = {}
+
+
+def _fetch_lock(key: str) -> threading.Lock:
+    with _MEMORY_LOCK:
+        return _FETCH_LOCKS.setdefault(key, threading.Lock())
 
 
 def resolve_token_cache(token_cache: Optional[str] = None) -> str:
@@ -55,14 +72,28 @@ class TokenManager:
             return
         self._rsc_dir = Path.home() / ".rsc"
         self._rsc_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        # mkdir's mode applies only when it creates the folder; tighten a
-        # folder that already exists with a wider mode.
-        try:
-            if self._rsc_dir.stat().st_mode & 0o077:
-                os.chmod(self._rsc_dir, 0o700)
-        except OSError:
-            pass
+        if _POSIX:
+            self._tighten_dir()
         self._cache_file = self._rsc_dir / f"token_cache_{key_hash}.json"
+
+    def _tighten_dir(self) -> None:
+        """mkdir's mode applies only to a new folder; tighten one that already exists."""
+        try:
+            st = self._rsc_dir.stat()
+        except OSError:
+            return
+        if st.st_uid != os.getuid():
+            print(
+                f"WARNING: '{self._rsc_dir}' belongs to another user (uid {st.st_uid}); "
+                "the token cache there may not be private.",
+                file=sys.stderr,
+            )
+            return
+        if st.st_mode & 0o077:
+            try:
+                os.chmod(self._rsc_dir, 0o700)
+            except OSError as exc:
+                print(f"WARNING: could not set '{self._rsc_dir}' to 0700: {exc}", file=sys.stderr)
 
     @property
     def token_cache(self) -> str:
@@ -70,20 +101,37 @@ class TokenManager:
 
     def get_token(self) -> str:
         cached = self._load_cache()
-        if cached and cached.get("expires_at", 0) > time.time() + 60:
+        if self._fresh(cached):
             return cached["access_token"]
-        return self._fetch_token()
+        with _fetch_lock(self._memory_key):
+            # Another client may have fetched while this one waited.
+            cached = self._load_cache()
+            if self._fresh(cached):
+                return cached["access_token"]
+            return self._fetch_token()
 
-    def invalidate(self) -> None:
+    @staticmethod
+    def _fresh(cached: Optional[dict]) -> bool:
+        return bool(cached) and cached.get("expires_at", 0) > time.time() + 60
+
+    def invalidate(self, stale_token: Optional[str] = None) -> None:
         """Drop the cached access token, so the next get_token() fetches a new one.
 
         Call this when RSC rejects the token (HTTP 401): RSC revokes issued
         tokens when a credential is rotated or deleted, before they expire.
+        With stale_token, drop the cache only if it still holds that token, so
+        a fresh token that another client just stored is kept.
         """
         if self._mode == "memory":
             with _MEMORY_LOCK:
-                _MEMORY_CACHE.pop(self._memory_key, None)
+                entry = _MEMORY_CACHE.get(self._memory_key)
+                if entry and (stale_token is None or entry.get("access_token") == stale_token):
+                    del _MEMORY_CACHE[self._memory_key]
             return
+        if stale_token is not None:
+            cached = self._load_cache()
+            if cached and cached.get("access_token") != stale_token:
+                return
         try:
             self._cache_file.unlink()
         except FileNotFoundError:
@@ -94,29 +142,52 @@ class TokenManager:
             with _MEMORY_LOCK:
                 return _MEMORY_CACHE.get(self._memory_key)
         try:
-            st = self._cache_file.stat()
+            # O_NOFOLLOW: never read a token through a planted symlink.
+            fd = os.open(self._cache_file, os.O_RDONLY | _O_NOFOLLOW)
         except OSError:
             return None
-        # Do not trust a token file that other users can read or that belongs
-        # to another user: get a new token, and the write below resets it to 0600.
-        if st.st_mode & 0o077 or (hasattr(os, "getuid") and st.st_uid != os.getuid()):
-            return None
         try:
-            with open(self._cache_file) as f:
+            if _POSIX:
+                st = os.fstat(fd)
+                # Do not trust a token file that is not a regular file, that
+                # other users can read, or that belongs to another user. Get a
+                # new token instead; the save replaces the file.
+                if not stat.S_ISREG(st.st_mode) or st.st_mode & 0o077 or st.st_uid != os.getuid():
+                    return None
+            with os.fdopen(fd, "r") as f:
+                fd = None
                 return json.load(f)
-        except (json.JSONDecodeError, OSError):
+        except (json.JSONDecodeError, OSError, ValueError):
             return None
+        finally:
+            if fd is not None:
+                os.close(fd)
 
     def _save_cache(self, cache: dict) -> None:
         if self._mode == "memory":
             with _MEMORY_LOCK:
                 _MEMORY_CACHE[self._memory_key] = cache
             return
-        fd = os.open(self._cache_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        # O_CREAT's mode applies only to a new file; set 0600 on every write.
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w") as f:
-            json.dump(cache, f)
+        # Write a new private file next to the cache, then rename it over the
+        # cache. The rename replaces a symlink or a file owned by another user
+        # (the user owns ~/.rsc) instead of writing through it, and a reader
+        # never sees a half-written file.
+        tmp = self._cache_file.with_name(
+            f".{self._cache_file.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW, 0o600)
+        try:
+            with os.fdopen(fd, "w") as f:
+                fd = None
+                json.dump(cache, f)
+            os.replace(tmp, self._cache_file)
+        except BaseException:
+            if fd is not None:
+                os.close(fd)
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
 
     def _fetch_token(self) -> str:
         # `requests` and `urllib` (used for the GraphQL calls in client.py) each

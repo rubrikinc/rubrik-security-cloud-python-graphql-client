@@ -17,7 +17,7 @@ from rsc.auth import TokenManager, resolve_token_cache
 from rsc.client import RSCClient
 from rsc.config import Config
 
-pytestmark = pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+posix_only = pytest.mark.skipif(os.name != "posix", reason="POSIX file modes")
 
 
 class FakeResponse:
@@ -57,6 +57,7 @@ def _mode(path):
     return stat.S_IMODE(path.stat().st_mode)
 
 
+@posix_only
 def test_default_is_file_cache(home):
     tmp_path, issued = home
     tm = TokenManager(_config())
@@ -109,6 +110,7 @@ def test_unknown_mode_is_refused():
         resolve_token_cache("disk")
 
 
+@posix_only
 def test_readable_cache_file_is_ignored_and_tightened(home):
     tmp_path, issued = home
     tm = TokenManager(_config())
@@ -117,11 +119,12 @@ def test_readable_cache_file_is_ignored_and_tightened(home):
     os.chmod(cache, 0o644)
     # A file others can read is not trusted: get a new token...
     assert TokenManager(_config()).get_token() == "tok-1"
-    # ...and the write sets the existing file back to 0600.
+    # ...and the save replaces it with a 0600 file.
     assert _mode(cache) == 0o600
     assert json.loads(cache.read_text())["access_token"] == "tok-1"
 
 
+@posix_only
 def test_existing_wide_folder_is_tightened(home):
     tmp_path, _ = home
     rsc_dir = tmp_path / ".rsc"
@@ -138,3 +141,105 @@ def test_expired_memory_token_is_refetched(home):
     import rsc.auth
     rsc.auth._MEMORY_CACHE[tm._memory_key]["expires_at"] = time.time() + 10   # inside the 60 s margin
     assert tm.get_token() == "tok-1"
+
+
+# --- review follow-ups: Windows, symlinks, other owners, concurrency, 401 ---
+
+def test_non_posix_skips_mode_and_owner_checks(home, monkeypatch):
+    """On Windows st_mode reads 0o666 and there is no fchmod before 3.13:
+    the cache must still be reused, not rejected on every run."""
+    tmp_path, issued = home
+    monkeypatch.setattr("rsc.auth._POSIX", False)
+    monkeypatch.delattr(os, "fchmod", raising=False)
+    tm = TokenManager(_config())
+    assert tm.get_token() == "tok-0"
+    if os.name == "posix":
+        os.chmod(tm._cache_file, 0o666)   # what Windows reports for a writable file
+    assert TokenManager(_config()).get_token() == "tok-0"
+    assert issued == ["tok-0"]
+
+
+@posix_only
+def test_symlinked_cache_file_is_replaced_not_followed(home):
+    tmp_path, issued = home
+    tm = TokenManager(_config())
+    target = tmp_path / "elsewhere.json"
+    target.write_text("{}")
+    target.chmod(0o600)
+    tm._cache_file.symlink_to(target)
+    assert tm.get_token() == "tok-0"           # the link is not trusted
+    assert not tm._cache_file.is_symlink()     # the save replaced the link
+    assert target.read_text() == "{}"          # and wrote nothing through it
+    assert _mode(tm._cache_file) == 0o600
+    assert TokenManager(_config()).get_token() == "tok-0"
+
+
+@posix_only
+def test_cache_file_of_another_user_is_replaced(home, monkeypatch):
+    tmp_path, issued = home
+    tm = TokenManager(_config())
+    tm.get_token()
+    inode = tm._cache_file.stat().st_ino
+    real_uid = os.getuid()
+    # The file now looks as if another user (for example root under sudo) owns it.
+    monkeypatch.setattr("rsc.auth.os.getuid", lambda: real_uid + 1)
+    assert TokenManager(_config()).get_token() == "tok-1"
+    assert tm._cache_file.stat().st_ino != inode   # a new file, not a failed write
+    assert not list((tmp_path / ".rsc").glob(".token_cache_*.tmp"))
+
+
+def test_concurrent_memory_clients_sign_in_once(home, monkeypatch):
+    import threading
+    _, issued = home
+    real_post = __import__("rsc.auth", fromlist=["requests"]).requests.post
+
+    def slow_post(url, **kwargs):
+        time.sleep(0.05)
+        return real_post(url, **kwargs)
+
+    monkeypatch.setattr("rsc.auth.requests.post", slow_post)
+    results = []
+    threads = [threading.Thread(target=lambda: results.append(
+        TokenManager(_config(), token_cache="memory").get_token())) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert issued == ["tok-0"] and results == ["tok-0"] * 8
+
+
+@pytest.mark.parametrize("mode", ["memory", "file"])
+def test_invalidate_keeps_a_newer_token(home, mode):
+    _, issued = home
+    tm = TokenManager(_config(), token_cache=mode)
+    tm.get_token()                       # tok-0
+    tm.invalidate()
+    tm.get_token()                       # tok-1, stored by "another client"
+    tm.invalidate(stale_token="tok-0")   # a late 401 for the old token
+    assert tm.get_token() == "tok-1"
+    tm.invalidate(stale_token="tok-1")
+    assert tm.get_token() == "tok-2"
+
+
+def test_401_in_memory_mode_refreshes_through_execute(home, monkeypatch):
+    import rsc.client as client_mod
+    _, issued = home
+    calls = []
+
+    class Endpoint:
+        def __init__(self, url, headers, timeout=None, urlopen=None):
+            self.token = headers["Authorization"].removeprefix("Bearer ")
+
+        def __call__(self, operation, variables=None):
+            calls.append(self.token)
+            if self.token == "tok-0":         # RSC revoked the first token
+                return {"data": None, "errors": [{"message": "HTTP Error 401", "status": 401}]}
+            return {"data": {"accountId": "acct"}}
+
+    monkeypatch.setattr(client_mod, "HTTPEndpoint", Endpoint)
+    client = RSCClient(config=_config(), token_cache="memory")
+    assert client.execute("query { accountId }")["data"] == {"accountId": "acct"}
+    assert calls == ["tok-0", "tok-1"] and issued == ["tok-0", "tok-1"]
+    # A second client in the process uses the new shared token.
+    RSCClient(config=_config(), token_cache="memory").execute("query { accountId }")
+    assert issued == ["tok-0", "tok-1"]
