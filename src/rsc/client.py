@@ -36,8 +36,6 @@ class RSCClient:
     @property
     def endpoint(self) -> HTTPEndpoint:
         token = self._token_manager.get_token()
-        # Kept so a 401 drops only this token, not a newer one another client stored.
-        self._last_token = token
         headers = {"Authorization": f"Bearer {token}"}
         headers.update(_sdk_headers(self._product, self._product_version))
         # sgqlc's HTTPEndpoint defaults to plain urllib.request.urlopen, which
@@ -83,11 +81,19 @@ class RSCClient:
         token keeps failing with 401 until it expires (hours), even though the
         current credentials would get a valid one.
         """
-        result = self.endpoint(operation, variables=variables)
+        endpoint = self.endpoint
+        result = endpoint(operation, variables=variables)
         if self._is_unauthorized(result):
-            self._token_manager.invalidate(getattr(self, "_last_token", None))
+            # Drop only the token this request used (a local, so threads that
+            # share one client never drop each other's newer token).
+            self._token_manager.invalidate(self._bearer_token(endpoint))
             result = self.endpoint(operation, variables=variables)
         return result
+
+    @staticmethod
+    def _bearer_token(endpoint) -> "str | None":
+        auth = (getattr(endpoint, "base_headers", None) or {}).get("Authorization", "")
+        return auth[len("Bearer "):] if auth.startswith("Bearer ") else None
 
     def execute(self, operation, variables: dict = None, max_records: int = None):
         variables = dict(variables or {})

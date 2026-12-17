@@ -37,6 +37,7 @@ class FakeResponse:
 def home(tmp_path, monkeypatch):
     monkeypatch.setattr("rsc.auth.Path.home", staticmethod(lambda: tmp_path))
     monkeypatch.setattr("rsc.auth._MEMORY_CACHE", {})
+    monkeypatch.setattr("rsc.auth._WARNED", set())
     monkeypatch.delenv("RSC_TOKEN_CACHE", raising=False)
     issued = []
 
@@ -228,6 +229,7 @@ def test_401_in_memory_mode_refreshes_through_execute(home, monkeypatch):
 
     class Endpoint:
         def __init__(self, url, headers, timeout=None, urlopen=None):
+            self.base_headers = headers
             self.token = headers["Authorization"].removeprefix("Bearer ")
 
         def __call__(self, operation, variables=None):
@@ -243,3 +245,109 @@ def test_401_in_memory_mode_refreshes_through_execute(home, monkeypatch):
     # A second client in the process uses the new shared token.
     RSCClient(config=_config(), token_cache="memory").execute("query { accountId }")
     assert issued == ["tok-0", "tok-1"]
+
+
+# --- second review: best-effort cache, warn once, temp files, shared clients ---
+
+@posix_only
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root ignores modes")
+def test_unwritable_cache_folder_still_returns_the_token(home, capsys):
+    tmp_path, issued = home
+    TokenManager(_config())                   # creates ~/.rsc
+    rsc_dir = tmp_path / ".rsc"
+    rsc_dir.chmod(0o500)                      # like a folder another user owns
+    try:
+        assert TokenManager(_config()).get_token() == "tok-0"
+        assert TokenManager(_config()).get_token() == "tok-1"   # nothing cached
+        err = capsys.readouterr().err
+        assert err.count("could not write the token cache") == 1  # warned once
+    finally:
+        rsc_dir.chmod(0o700)
+
+
+def test_failed_rename_still_returns_the_token(home, monkeypatch, capsys):
+    """On Windows, os.replace fails while another process reads the cache file."""
+    tmp_path, issued = home
+
+    def busy(src, dst):
+        raise PermissionError("the file is in use")
+
+    monkeypatch.setattr("rsc.auth.os.replace", busy)
+    tm = TokenManager(_config())
+    assert tm.get_token() == "tok-0"
+    assert "could not write the token cache" in capsys.readouterr().err
+    assert not list((tmp_path / ".rsc").glob(".token_cache_*.tmp"))   # temp file removed
+
+
+def test_invalidate_survives_an_undeletable_cache(home, monkeypatch, capsys):
+    tm = TokenManager(_config())
+    tm.get_token()
+
+    def denied(self, *a, **k):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr("rsc.auth.Path.unlink", denied)
+    tm.invalidate()                           # no exception
+    assert "could not delete the token cache" in capsys.readouterr().err
+
+
+def test_read_only_home_still_signs_in(home, monkeypatch, capsys):
+    def denied(self, *a, **k):
+        raise PermissionError("read-only file system")
+
+    monkeypatch.setattr("rsc.auth.Path.mkdir", denied)
+    monkeypatch.setattr("rsc.auth._POSIX", False)
+    assert TokenManager(_config()).get_token() == "tok-0"
+    assert "could not create" in capsys.readouterr().err
+
+
+@posix_only
+def test_foreign_folder_warning_prints_once_per_process(home, monkeypatch, capsys):
+    TokenManager(_config())
+    real_uid = os.getuid()
+    monkeypatch.setattr("rsc.auth.os.getuid", lambda: real_uid + 1)
+    for _ in range(3):
+        TokenManager(_config())
+    assert capsys.readouterr().err.count("belongs to another user") == 1
+
+
+def test_stale_temp_files_are_removed(home):
+    tmp_path, _ = home
+    tm = TokenManager(_config())
+    old = tm._cache_file.with_name(f".{tm._cache_file.name}.1.aaaa.tmp")
+    new = tm._cache_file.with_name(f".{tm._cache_file.name}.2.bbbb.tmp")
+    for f in (old, new):
+        f.write_text('{"access_token": "leftover"}')
+    past = time.time() - 3600
+    os.utime(old, (past, past))
+    TokenManager(_config())
+    assert not old.exists()                   # left by a killed process
+    assert new.exists()                       # may be another process's write in progress
+
+
+def test_late_401_keeps_a_token_another_thread_stored(home, monkeypatch):
+    """Threads sharing one client: a 401 for the old token must not drop the new one."""
+    import rsc.auth
+    import rsc.client as client_mod
+    _, issued = home
+    client = RSCClient(config=_config(), token_cache="memory")
+    key = client._token_manager._memory_key
+    rsc.auth._MEMORY_CACHE[key] = {"access_token": "old", "expires_at": time.time() + 3600}
+    calls = []
+
+    class Endpoint:
+        def __init__(self, url, headers, timeout=None, urlopen=None):
+            self.base_headers = headers
+            self.token = headers["Authorization"].removeprefix("Bearer ")
+
+        def __call__(self, operation, variables=None):
+            calls.append(self.token)
+            if self.token == "old":
+                # Meanwhile another thread got and stored a new token.
+                rsc.auth._MEMORY_CACHE[key] = {"access_token": "newer", "expires_at": time.time() + 3600}
+                return {"data": None, "errors": [{"message": "HTTP Error 401", "status": 401}]}
+            return {"data": {"accountId": "acct"}}
+
+    monkeypatch.setattr(client_mod, "HTTPEndpoint", Endpoint)
+    assert client.execute("query { accountId }")["data"] == {"accountId": "acct"}
+    assert calls == ["old", "newer"] and issued == []   # no extra sign-in

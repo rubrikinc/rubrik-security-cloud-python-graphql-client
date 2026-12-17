@@ -34,6 +34,21 @@ _MEMORY_LOCK = threading.Lock()
 _FETCH_LOCKS: dict = {}
 
 
+# Temp files older than this are left over from a process that was killed
+# between writing and renaming; younger ones may belong to a running write.
+_STALE_TMP_SECONDS = 600
+_WARNED: set = set()
+
+
+def _warn_once(key: str, message: str) -> None:
+    """Print a warning once per process (a service may create a client per request)."""
+    with _MEMORY_LOCK:
+        if key in _WARNED:
+            return
+        _WARNED.add(key)
+    print(f"WARNING: {message}", file=sys.stderr)
+
+
 def _fetch_lock(key: str) -> threading.Lock:
     with _MEMORY_LOCK:
         return _FETCH_LOCKS.setdefault(key, threading.Lock())
@@ -71,10 +86,35 @@ class TokenManager:
         if self._mode == "memory":
             return
         self._rsc_dir = Path.home() / ".rsc"
-        self._rsc_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            self._rsc_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        except OSError as exc:
+            # For example a read-only home folder. Sign-in still works; each
+            # run signs in again because nothing can be cached.
+            _warn_once(f"mkdir:{self._rsc_dir}", f"could not create {self._rsc_dir} for the token cache: {exc}")
         if _POSIX:
             self._tighten_dir()
         self._cache_file = self._rsc_dir / f"token_cache_{key_hash}.json"
+        self._remove_stale_temp_files()
+
+    def _remove_stale_temp_files(self) -> None:
+        """Delete temp files that a killed process left between write and rename.
+
+        They hold a live token. Only files older than a few minutes, so a
+        write that another process is doing now is not disturbed.
+        """
+        cutoff = time.time() - _STALE_TMP_SECONDS
+        try:
+            leftovers = list(self._rsc_dir.glob(f".{self._cache_file.name}.*.tmp"))
+        except OSError:
+            return
+        for tmp in leftovers:
+            try:
+                st = tmp.lstat()
+                if st.st_mtime < cutoff and (not _POSIX or st.st_uid == os.getuid()):
+                    tmp.unlink()
+            except OSError:
+                pass
 
     def _tighten_dir(self) -> None:
         """mkdir's mode applies only to a new folder; tighten one that already exists."""
@@ -83,17 +123,15 @@ class TokenManager:
         except OSError:
             return
         if st.st_uid != os.getuid():
-            print(
-                f"WARNING: '{self._rsc_dir}' belongs to another user (uid {st.st_uid}); "
-                "the token cache there may not be private.",
-                file=sys.stderr,
-            )
+            _warn_once(f"owner:{self._rsc_dir}",
+                       f"'{self._rsc_dir}' belongs to another user (uid {st.st_uid}); the token "
+                       "cache there may not be private or writable.")
             return
         if st.st_mode & 0o077:
             try:
                 os.chmod(self._rsc_dir, 0o700)
             except OSError as exc:
-                print(f"WARNING: could not set '{self._rsc_dir}' to 0700: {exc}", file=sys.stderr)
+                _warn_once(f"chmod:{self._rsc_dir}", f"could not set '{self._rsc_dir}' to 0700: {exc}")
 
     @property
     def token_cache(self) -> str:
@@ -136,6 +174,10 @@ class TokenManager:
             self._cache_file.unlink()
         except FileNotFoundError:
             pass
+        except OSError as exc:
+            # The cache is an optimization; the caller still gets a new token
+            # from RSC, which then fails to replace this file (warned there).
+            _warn_once(f"unlink:{self._cache_file}", f"could not delete the token cache {self._cache_file}: {exc}")
 
     def _load_cache(self) -> Optional[dict]:
         if self._mode == "memory":
@@ -219,5 +261,13 @@ class TokenManager:
         data = resp.json()
         token = data["access_token"]
         expires_in = data.get("expires_in", 3600)
-        self._save_cache({"access_token": token, "expires_at": time.time() + expires_in})
+        try:
+            self._save_cache({"access_token": token, "expires_at": time.time() + expires_in})
+        except OSError as exc:
+            # The cache is only an optimization: a full disk, a read-only or
+            # foreign-owned ~/.rsc, or (on Windows) a reader that holds the file
+            # open must not fail a call that already has a valid token.
+            _warn_once(f"save:{self._cache_file}",
+                       f"could not write the token cache {self._cache_file} ({exc}); "
+                       "each run will sign in to RSC again until this is fixed.")
         return token
