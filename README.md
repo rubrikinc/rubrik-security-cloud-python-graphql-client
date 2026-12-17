@@ -65,6 +65,7 @@ You can also point this file at a service account file:
 | `RSC_CLIENT_ID` | OAuth2 client ID |
 | `RSC_CLIENT_SECRET` | OAuth2 client secret |
 | `RSC_CA_CERT_FILE` | Path to a CA certificate (PEM) to trust, for connecting to a self-signed RSC endpoint |
+| `RSC_TOKEN_CACHE` | `file` (default) or `memory`. See [Token caching](#token-caching) |
 
 **Precedence:** `RSC_SERVICE_ACCOUNT_FILE` → `RSC_URL`/`RSC_CLIENT_ID`/`RSC_CLIENT_SECRET` → `~/.rsc/config.json`. `RSC_CA_CERT_FILE` sits outside that ladder: it is an environment variable only, and applies whichever of the above you use to supply credentials.
 
@@ -269,6 +270,16 @@ Then commit the updated `mcp_index.json`, `mcp_types.json`, and `mcp_bm25_corpus
 
 ## Token caching
 
-Tokens are cached in `~/.rsc/token_cache_<hash>.json` (`0600` permissions) and reused until 60 seconds before expiry. Short-lived callers like cron jobs or Telegraf scripts won't re-authenticate on every run. Cache files are keyed by a hash of the RSC URL and client ID, so multiple accounts on the same machine stay isolated.
+By default, tokens are cached in `~/.rsc/token_cache_<hash>.json` and reused until 60 seconds before expiry. Short-lived callers like cron jobs or Telegraf scripts won't re-authenticate on every run, so RSC doesn't record a new sign-in each time. Cache files are keyed by a hash of the RSC URL and client ID, so multiple accounts on the same machine stay isolated.
+
+The client keeps the cache private. It writes each token to a new `0600` file in `~/.rsc` and renames it over the cache file, so it never writes through a symlink and a reader never sees a half-written file. It deletes temp files that a killed process left behind. The cache is only an optimization: if the client cannot write it (a full disk, a read-only home folder, a `~/.rsc` that another user owns), it prints one warning, returns the token and keeps it in memory for the rest of the process, so a long-running process still signs in only once. After RSC rejects a token, the client never reads that token back from a cache file it could not delete. On Linux and macOS it also never reads a cache file through a symlink, sets `~/.rsc` to `0700`, warns if another user owns `~/.rsc`, and ignores a cache file that other users can read or that another user owns (for example, one left by a run under `sudo`), fetching a new token instead. On Windows, the user profile's access control protects `~/.rsc`.
+
+Long-running services that hold one client for their whole life don't need a file cache. Keep the token in memory only, so it never reaches disk:
+
+```python
+client = RSCClient(token_cache="memory")
+```
+
+or set `RSC_TOKEN_CACHE=memory`. The argument takes precedence over the environment variable. All clients in one process that use the same credential share the memory cache, so a service that creates a new client per request still signs in once. A memory cache lasts as long as the process, so a new process signs in again.
 
 RSC revokes issued tokens at once when you rotate a service account's secret or delete the account. If RSC rejects a cached token with HTTP 401, `execute()` deletes the cache file, gets a new token with the current credentials and retries the request once. After a secret rotation you only need to update the credentials; you don't need to clear the cache by hand.

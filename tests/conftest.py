@@ -22,3 +22,11 @@ def valid_pem(tmp_path):
     path = tmp_path / "ca.pem"
     shutil.copyfile(certifi.where(), path)
     return str(path)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_token_cache_state(monkeypatch):
+    """Process-wide token cache state must not leak from one test into the next."""
+    for name in ("_MEMORY_CACHE", "_FALLBACK_CACHE", "_REJECTED", "_FETCH_LOCKS"):
+        monkeypatch.setattr(f"rsc.auth.{name}", {})
+    monkeypatch.setattr("rsc.auth._WARNED", set())
