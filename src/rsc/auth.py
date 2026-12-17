@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import threading
 import time
 from pathlib import Path
 from typing import Optional
@@ -14,6 +15,12 @@ from ._version import _user_agent
 
 TOKEN_CACHE_MODES = ("file", "memory")
 
+# Memory cache, shared by every client in this process and keyed like the
+# file cache, so a service that creates a new RSCClient per request still
+# signs in to RSC once per credential, not once per request.
+_MEMORY_CACHE: dict = {}
+_MEMORY_LOCK = threading.Lock()
+
 
 def resolve_token_cache(token_cache: Optional[str] = None) -> str:
     """Pick the token cache mode: the argument, else RSC_TOKEN_CACHE, else "file".
@@ -21,7 +28,8 @@ def resolve_token_cache(token_cache: Optional[str] = None) -> str:
     "file" keeps the access token in ~/.rsc (mode 0600) so short-lived
     processes, such as scheduled jobs that start a new process for each run,
     reuse one token instead of signing in to RSC on every run. "memory" keeps
-    the token in this process only and never writes it to disk; use it for
+    the token in this process only (shared by all clients in the process
+    that use the same credential) and never writes it to disk; use it for
     long-running services.
     """
     mode = token_cache or os.environ.get("RSC_TOKEN_CACHE") or "file"
@@ -37,8 +45,12 @@ class TokenManager:
     def __init__(self, config: Config, token_cache: Optional[str] = None):
         self._config = config
         self._mode = resolve_token_cache(token_cache)
-        self._memory: Optional[dict] = None
         self._cache_file: Optional[Path] = None
+        # Key on the credential, not just the tenant, so a service account and a
+        # PAT for the same tenant never share (and silently swap) a cached token.
+        cache_key = f"{config.url}|{config.client_id}"
+        key_hash = hashlib.sha256(cache_key.encode()).hexdigest()[:12]
+        self._memory_key = key_hash
         if self._mode == "memory":
             return
         self._rsc_dir = Path.home() / ".rsc"
@@ -50,10 +62,6 @@ class TokenManager:
                 os.chmod(self._rsc_dir, 0o700)
         except OSError:
             pass
-        # Key on the credential, not just the tenant, so a service account and a
-        # PAT for the same tenant never share (and silently swap) a cached token.
-        cache_key = f"{config.url}|{config.client_id}"
-        key_hash = hashlib.sha256(cache_key.encode()).hexdigest()[:12]
         self._cache_file = self._rsc_dir / f"token_cache_{key_hash}.json"
 
     @property
@@ -72,8 +80,9 @@ class TokenManager:
         Call this when RSC rejects the token (HTTP 401): RSC revokes issued
         tokens when a credential is rotated or deleted, before they expire.
         """
-        self._memory = None
-        if self._cache_file is None:
+        if self._mode == "memory":
+            with _MEMORY_LOCK:
+                _MEMORY_CACHE.pop(self._memory_key, None)
             return
         try:
             self._cache_file.unlink()
@@ -82,7 +91,8 @@ class TokenManager:
 
     def _load_cache(self) -> Optional[dict]:
         if self._mode == "memory":
-            return self._memory
+            with _MEMORY_LOCK:
+                return _MEMORY_CACHE.get(self._memory_key)
         try:
             st = self._cache_file.stat()
         except OSError:
@@ -99,7 +109,8 @@ class TokenManager:
 
     def _save_cache(self, cache: dict) -> None:
         if self._mode == "memory":
-            self._memory = cache
+            with _MEMORY_LOCK:
+                _MEMORY_CACHE[self._memory_key] = cache
             return
         fd = os.open(self._cache_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         # O_CREAT's mode applies only to a new file; set 0600 on every write.

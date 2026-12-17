@@ -36,6 +36,7 @@ class FakeResponse:
 @pytest.fixture
 def home(tmp_path, monkeypatch):
     monkeypatch.setattr("rsc.auth.Path.home", staticmethod(lambda: tmp_path))
+    monkeypatch.setattr("rsc.auth._MEMORY_CACHE", {})
     monkeypatch.delenv("RSC_TOKEN_CACHE", raising=False)
     issued = []
 
@@ -77,6 +78,16 @@ def test_memory_cache_writes_nothing(home):
     assert not (tmp_path / ".rsc").exists()
     tm.invalidate()
     assert tm.get_token() == "tok-1"
+
+
+def test_memory_cache_is_shared_in_the_process(home):
+    _, issued = home
+    # A service that builds a new client per request signs in once.
+    for _ in range(3):
+        RSCClient(config=_config(), token_cache="memory")._token_manager.get_token()
+    assert issued == ["tok-0"]
+    other = Config(url="https://rsc.example.com", client_id="other", client_secret="s")
+    assert TokenManager(other, token_cache="memory").get_token() == "tok-1"
 
 
 def test_env_selects_memory(home, monkeypatch):
@@ -124,5 +135,6 @@ def test_expired_memory_token_is_refetched(home):
     _, issued = home
     tm = TokenManager(_config(), token_cache="memory")
     tm.get_token()
-    tm._memory["expires_at"] = time.time() + 10   # inside the 60 s margin
+    import rsc.auth
+    rsc.auth._MEMORY_CACHE[tm._memory_key]["expires_at"] = time.time() + 10   # inside the 60 s margin
     assert tm.get_token() == "tok-1"

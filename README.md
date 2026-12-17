@@ -280,6 +280,6 @@ Long-running services that hold one client for their whole life don't need a fil
 client = RSCClient(token_cache="memory")
 ```
 
-or set `RSC_TOKEN_CACHE=memory`. The argument takes precedence over the environment variable. A memory cache lasts as long as the process, so a new process signs in again.
+or set `RSC_TOKEN_CACHE=memory`. The argument takes precedence over the environment variable. All clients in one process that use the same credential share the memory cache, so a service that creates a new client per request still signs in once. A memory cache lasts as long as the process, so a new process signs in again.
 
 RSC revokes issued tokens at once when you rotate a service account's secret or delete the account. If RSC rejects a cached token with HTTP 401, `execute()` deletes the cache file, gets a new token with the current credentials and retries the request once. After a secret rotation you only need to update the credentials; you don't need to clear the cache by hand.
